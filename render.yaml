@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: preparation-commande-lingerie
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn server:app
+    healthCheckPath: /api/health
+    plan: free
