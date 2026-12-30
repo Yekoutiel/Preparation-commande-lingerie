@@ -49,7 +49,9 @@ def admin_required(fn):
   if session.get('role')!='admin': return jsonify(error='Accès administrateur requis'),403
   return fn(*a,**kw)
  return wrap
-
+@app.get('/')
+def home():
+    return render_template('index.html')
 @app.get('/api/health')
 def health():
     try:
