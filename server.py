@@ -50,14 +50,21 @@ def admin_required(fn):
   return fn(*a,**kw)
  return wrap
 
-@app.get('/')
-def home(): return render_template('index.html')
 @app.get('/api/health')
 def health():
- try:
-  with db() as c: c.execute('SELECT 1')
-  return {'status':'ok'}
- except Exception as e: return jsonify(status='error',detail=str(e)),503
+    try:
+        init_db()
+        with db() as c:
+            tables = c.execute("""
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = 'public'
+                ORDER BY table_name
+            """).fetchall()
+        return jsonify(status='ok', tables=[x['table_name'] for x in tables])
+    except Exception as e:
+        app.logger.exception("ERREUR INITIALISATION BASE")
+        return jsonify(status='error', detail=str(e)), 503
 @app.post('/api/login')
 def login():
  d=request.get_json() or {}
