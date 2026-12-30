@@ -170,5 +170,7 @@ def stats():
  with db() as c:
   return jsonify(c.execute("SELECT s.name service,a.code article_code,a.name article_name,COALESCE(SUM(d.quantity),0) quantity FROM deliveries d JOIN mappings m ON m.id=d.mapping_id JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id WHERE d.delivery_date>=date_trunc('month',CURRENT_DATE)::date GROUP BY s.name,a.code,a.name ORDER BY s.name,a.name").fetchall())
 
+init_db()
+
 if __name__=='__main__':
- init_db();app.run(host='0.0.0.0',port=int(os.getenv('PORT',5000)))
+ app.run(host='0.0.0.0',port=int(os.getenv('PORT',5000)))
