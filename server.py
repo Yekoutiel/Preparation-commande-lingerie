@@ -34,6 +34,7 @@ def init_db():
             password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'preparateur',
             active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ DEFAULT now())''')
         c.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT')
+        c.execute('ALTER TABLE services ADD COLUMN IF NOT EXISTS uf TEXT')
         c.execute('''CREATE TABLE IF NOT EXISTS services(id BIGSERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL, active BOOLEAN DEFAULT TRUE)''')
         c.execute('''CREATE TABLE IF NOT EXISTS articles(id BIGSERIAL PRIMARY KEY, code TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(code,name))''')
         c.execute('''CREATE TABLE IF NOT EXISTS mappings(id BIGSERIAL PRIMARY KEY, barcode TEXT UNIQUE NOT NULL,
@@ -44,7 +45,7 @@ def init_db():
             quantity INTEGER NOT NULL, reason TEXT, created_by BIGINT REFERENCES users, created_at TIMESTAMPTZ DEFAULT now())''')
         c.execute('''CREATE TABLE IF NOT EXISTS deliveries(id BIGSERIAL PRIMARY KEY, mapping_id BIGINT REFERENCES mappings,
             delivery_date DATE NOT NULL DEFAULT CURRENT_DATE, quantity INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'a_preparer', created_by BIGINT REFERENCES users,
+            status TEXT NOT NULL DEFAULT 'livre', created_by BIGINT REFERENCES users,
             validated_by BIGINT REFERENCES users, created_at TIMESTAMPTZ DEFAULT now())''')
         c.execute('''CREATE TABLE IF NOT EXISTS audit(id BIGSERIAL PRIMARY KEY, user_id BIGINT REFERENCES users,
             action TEXT NOT NULL, detail TEXT, created_at TIMESTAMPTZ DEFAULT now())''')
@@ -164,7 +165,7 @@ def forgot_password():
 @app.post('/api/password/reset')
 def reset_password():
     d=request.get_json() or {}; identity=str(d.get('identity','')).strip(); code=str(d.get('code','')).strip(); password=str(d.get('password',''))
-    if len(password)<10: return jsonify(error='Le nouveau mot de passe doit contenir au moins 10 caractères.'),400
+    if len(password)<4: return jsonify(error='Le nouveau mot de passe doit contenir au moins 4 caractères.'),400
     digest=hashlib.sha256(code.encode()).hexdigest()
     with db() as c:
         u=c.execute('SELECT id FROM users WHERE active=TRUE AND (username=%s OR lower(email)=lower(%s))',(identity,identity)).fetchone()
@@ -179,7 +180,7 @@ def reset_password():
 @login_required
 def scan(barcode):
     with db() as c:
-        x=c.execute('''SELECT m.id,m.barcode,m.dotations,s.name service,a.code article_code,a.name article_name
+        x=c.execute('''SELECT m.id,m.barcode,m.dotations,s.name service,s.uf,a.code article_code,a.name article_name
             FROM mappings m JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id
             WHERE m.barcode=%s AND s.active=TRUE''',(barcode,)).fetchone()
         if not x:return jsonify(error='Code-barres inconnu'),404
@@ -199,7 +200,7 @@ def releve():
         if not x:return jsonify(error='Code-barres inconnu'),404
         dot=int(x['dotations'][date.today().weekday()]); qty=max(0,dot-remaining)
         c.execute("INSERT INTO movements(mapping_id,movement_type,remaining,quantity,created_by) VALUES(%s,'releve',%s,%s,%s)",(x['id'],remaining,qty,session['uid']))
-        if qty>0: c.execute("INSERT INTO deliveries(mapping_id,quantity,created_by) VALUES(%s,%s,%s)",(x['id'],qty,session['uid']))
+        if qty>0: c.execute("INSERT INTO deliveries(mapping_id,quantity,created_by,status) VALUES(%s,%s,%s,'livre')",(x['id'],qty,session['uid']))
         return {'dotation':dot,'remaining':remaining,'quantity':qty,'status':'a_preparer' if qty else 'aucun_complement'}
 
 @app.post('/api/urgent')
@@ -212,7 +213,7 @@ def urgent():
         x=c.execute('SELECT id FROM mappings WHERE barcode=%s',(barcode,)).fetchone()
         if not x:return jsonify(error='Code-barres inconnu'),404
         c.execute("INSERT INTO movements(mapping_id,movement_type,quantity,reason,created_by) VALUES(%s,'urgent',%s,%s,%s)",(x['id'],qty,str(d.get('reason',''))[:500],session['uid']))
-        c.execute("INSERT INTO deliveries(mapping_id,quantity,created_by) VALUES(%s,%s,%s)",(x['id'],qty,session['uid']))
+        c.execute("INSERT INTO deliveries(mapping_id,quantity,created_by,status) VALUES(%s,%s,%s,'livre')",(x['id'],qty,session['uid']))
     return {'ok':True}
 
 @app.get('/api/deliveries')
@@ -238,7 +239,7 @@ def validate(did):
 @login_required
 @admin_required
 def admin_services():
-    with db() as c:return jsonify(c.execute('SELECT id,name,active FROM services ORDER BY name').fetchall())
+    with db() as c:return jsonify(c.execute('SELECT id,name,uf,active FROM services ORDER BY name').fetchall())
 
 @app.get('/api/admin/users')
 @login_required
@@ -251,7 +252,7 @@ def admin_users():
 @admin_required
 def save_user():
     d=request.get_json() or {}; username=str(d.get('username','')).strip(); password=str(d.get('password','')); full_name=str(d.get('full_name',username)).strip(); email=str(d.get('email','')).strip() or None
-    if not username or len(password)<10:return jsonify(error='Identifiant obligatoire et mot de passe de 10 caractères minimum'),400
+    if not username or len(password)<(10 if d.get('role')=='admin' else 4):return jsonify(error='Identifiant obligatoire et mot de passe trop court (4 caractères préparateur, 10 administrateur)'),400
     role='admin' if d.get('role')=='admin' else 'preparateur'
     with db() as c:
         c.execute('INSERT INTO users(username,full_name,email,password_hash,role) VALUES(%s,%s,%s,%s,%s)',(username,full_name,email,generate_password_hash(password),role))
@@ -264,10 +265,10 @@ def save_user():
 def admin_mappings():
     q=str(request.args.get('q','')).strip()
     with db() as c:
-        rows=c.execute('''SELECT m.id,m.barcode,m.dotations,s.name service,a.code article_code,a.name article_name
+        rows=c.execute('''SELECT m.id,m.barcode,m.dotations,s.name service,s.uf,a.code article_code,a.name article_name
             FROM mappings m JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id
-            WHERE (%s='' OR m.barcode ILIKE %s OR s.name ILIKE %s OR a.code ILIKE %s OR a.name ILIKE %s)
-            ORDER BY s.name,a.name LIMIT 1000''',(q,'%'+q+'%','%'+q+'%','%'+q+'%','%'+q+'%')).fetchall()
+            WHERE (%s='' OR m.barcode ILIKE %s OR s.name ILIKE %s OR s.uf ILIKE %s OR a.code ILIKE %s OR a.name ILIKE %s)
+            ORDER BY s.name,a.name LIMIT 1000''',(q,'%'+q+'%','%'+q+'%','%'+q+'%','%'+q+'%','%'+q+'%')).fetchall()
     return jsonify(rows)
 
 @app.post('/api/admin/mappings')
@@ -275,7 +276,7 @@ def admin_mappings():
 @admin_required
 def save_mapping():
     d=request.get_json() or {}
-    barcode=str(d.get('barcode','')).strip(); service=str(d.get('service','')).strip(); code=str(d.get('article_code','')).strip(); label=str(d.get('article_name','')).strip()
+    barcode=str(d.get('barcode','')).strip() or ('GHNE'+secrets.token_hex(7).upper()); service=str(d.get('service','')).strip(); code=str(d.get('article_code','')).strip(); label=str(d.get('article_name','')).strip()
     if not all([barcode,service,code,label]): return jsonify(error='Code-barres, service, code article et désignation sont obligatoires.'),400
     try:
         dotations=[max(0,int(d.get('dotations',{}).get(k,0) or 0)) for k in ['lun','mar','mer','jeu','ven','sam','dim']]
@@ -295,7 +296,10 @@ def save_service():
     d=request.get_json() or {}; name=str(d.get('name','')).strip()
     if not name:return jsonify(error='Nom obligatoire'),400
     with db() as c:
-        c.execute('INSERT INTO services(name) VALUES(%s) ON CONFLICT(name) DO NOTHING',(name,)); audit(c,'service_ajout',name)
+        sid=d.get('id'); uf=str(d.get('uf','')).strip() or None
+        if sid: c.execute('UPDATE services SET name=%s,uf=%s WHERE id=%s',(name,uf,sid))
+        else: c.execute('INSERT INTO services(name,uf) VALUES(%s,%s) ON CONFLICT(name) DO UPDATE SET uf=EXCLUDED.uf',(name,uf))
+        audit(c,'service_enregistre',name)
     return {'ok':True}
 
 @app.post('/api/admin/import')
@@ -404,31 +408,81 @@ def preparation_pdf():
     with db() as c:
         rows=c.execute('''SELECT s.name service,a.code article_code,a.name article_name,SUM(d.quantity)::int quantity
             FROM deliveries d JOIN mappings m ON m.id=d.mapping_id JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id
-            WHERE d.delivery_date=%s AND d.status='a_preparer' GROUP BY s.name,a.code,a.name ORDER BY s.name,a.name''',(day,)).fetchall()
-    by_service=defaultdict(list); by_article=defaultdict(int)
-    for r in rows:by_service[r['service']].append(r);by_article[(r['article_code'],r['article_name'])]+=r['quantity']
-    out=io.BytesIO(); p=canvas.Canvas(out,pagesize=A4); w,h=A4
-    def header(title,subtitle):
-        p.setFillColor(colors.HexColor('#12345A'));p.rect(0,h-82,w,82,fill=1,stroke=0)
-        p.setFillColor(colors.white);p.setFont('Helvetica-Bold',17);p.drawString(38,h-42,title)
-        p.setFont('Helvetica',9);p.drawString(38,h-61,subtitle);p.setFillColor(colors.black)
-    for service,items in by_service.items():
-        y=h-112; header('GHNE | Préparation lingerie',f'Service : {service}   •   Date : {datetime.strptime(day,"%Y-%m-%d").strftime("%d/%m/%Y")}')
-        p.setFont('Helvetica-Bold',9);p.drawString(38,y,'CODE');p.drawString(100,y,'DÉSIGNATION ARTICLE');p.drawRightString(w-42,y,'QUANTITÉ');y-=15
-        p.setStrokeColor(colors.HexColor('#DCE4EC'));p.line(38,y,w-38,y);y-=12; subtotal=0
-        for r in items:
-            if y<55:p.showPage();header('GHNE | Préparation lingerie',f'Service : {service} (suite)');y=h-105
-            p.setFont('Helvetica',9);p.drawString(38,y,str(r['article_code'])[:12]);p.drawString(100,y,str(r['article_name'])[:58]);p.drawRightString(w-42,y,str(r['quantity']));y-=17;subtotal+=r['quantity']
-        p.setFont('Helvetica-Bold',10);p.drawRightString(w-42,max(40,y-8),f'TOTAL SERVICE : {subtotal}')
-        p.showPage()
-    header('GHNE | Récapitulatif général',f'Toutes les préparations par article • {datetime.strptime(day,"%Y-%m-%d").strftime("%d/%m/%Y")}')
-    y=h-112;p.setFont('Helvetica-Bold',9);p.drawString(38,y,'CODE');p.drawString(100,y,'DÉSIGNATION ARTICLE');p.drawRightString(w-42,y,'TOTAL');y-=18;grand=0
-    for (code,label),qty in sorted(by_article.items(),key=lambda z:z[0][1]):
-        if y<55:p.showPage();header('GHNE | Récapitulatif général','Suite du récapitulatif par article');y=h-105
-        p.setFont('Helvetica',9);p.drawString(38,y,str(code)[:12]);p.drawString(100,y,str(label)[:65]);p.drawRightString(w-42,y,str(qty));y-=16;grand+=qty
-    p.setFont('Helvetica-Bold',12);p.drawRightString(w-42,max(40,y-12),f'TOTAL GÉNÉRAL À PRÉPARER : {grand}')
+            WHERE d.delivery_date=%s GROUP BY s.name,a.code,a.name ORDER BY s.name,a.name''',(day,)).fetchall()
+    return matrix_pdf(rows, day)
+
+def matrix_pdf(rows, day):
+    services=sorted({r['service'] for r in rows}); articles=sorted({(r['article_code'],r['article_name']) for r in rows})
+    values=defaultdict(int)
+    for r in rows: values[(r['service'],r['article_code'],r['article_name'])]+=r['quantity']
+    out=io.BytesIO(); p=canvas.Canvas(out,pagesize=landscape(A4)); w,h=landscape(A4)
+    p.setFont('Helvetica-Bold',13);p.drawString(25,h-27,'GHNE - Preparation lingerie - '+datetime.strptime(day,'%Y-%m-%d').strftime('%d/%m/%Y'))
+    p.setFont('Helvetica',8);p.drawString(25,h-42,'Quantites par service et article - total journalier')
+    n=max(1,len(articles)); col=(w-220)/n; rowh=min(19,(h-120)/max(1,len(services)+1)); fs=max(3,min(8,col/4))
+    y=h-78;p.setFont('Helvetica-Bold',7);p.drawString(25,y,'SERVICE')
+    for i,(code,label) in enumerate(articles):
+        p.saveState();p.translate(220+i*col+col/2,y);p.rotate(55);p.setFont('Helvetica',fs);p.drawString(0,0,str(code)+' '+str(label)[:23]);p.restoreState()
+    y-=14
+    for service in services:
+        if y<35:break
+        p.setFont('Helvetica',7);p.drawString(25,y,str(service)[:40])
+        for i,(code,label) in enumerate(articles):
+            v=values[(service,code,label)]
+            if v:p.setFont('Helvetica',fs);p.drawCentredString(220+i*col+col/2,y,str(v))
+        p.setStrokeColor(colors.lightgrey);p.line(25,y-4,w-20,y-4);y-=rowh
+    p.setFont('Helvetica-Bold',7);p.drawString(25,max(20,y),'TOTAL')
+    for i,(code,label) in enumerate(articles):p.drawCentredString(220+i*col+col/2,max(20,y),str(sum(values[(service,code,label)] for service in services)))
     p.save();out.seek(0)
     return send_file(out,mimetype='application/pdf',as_attachment=True,download_name=f'preparation_lingerie_{day}.pdf')
+
+@app.get('/api/preparation.csv')
+@login_required
+def preparation_csv():
+    day=request.args.get('date',date.today().isoformat())
+    with db() as c:
+        rows=c.execute('SELECT s.name service,s.uf,a.code article_code,a.name article_name,SUM(d.quantity)::int quantity FROM deliveries d JOIN mappings m ON m.id=d.mapping_id JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id WHERE d.delivery_date=%s GROUP BY s.name,s.uf,a.code,a.name ORDER BY s.name,a.name',(day,)).fetchall()
+    out=io.StringIO();wr=csv.writer(out,delimiter=';');wr.writerow(['Date','Service','UF','Code article','Article','Quantite'])
+    for r in rows:wr.writerow([day,r['service'],r['uf'] or '',r['article_code'],r['article_name'],r['quantity']])
+    return send_file(io.BytesIO(('\ufeff'+out.getvalue()).encode('utf-8')),mimetype='text/csv',as_attachment=True,download_name=f'preparation_{day}.csv')
+
+@app.get('/api/admin/stats.csv')
+@login_required
+@admin_required
+def stats_csv():
+    start=request.args.get('start',date.today().replace(day=1).isoformat());end=request.args.get('end',date.today().isoformat())
+    with db() as c:
+        rows=c.execute('SELECT s.name service,s.uf,a.code article_code,a.name article_name,SUM(d.quantity)::int quantity FROM deliveries d JOIN mappings m ON m.id=d.mapping_id JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id WHERE d.delivery_date BETWEEN %s AND %s GROUP BY s.name,s.uf,a.code,a.name ORDER BY s.name,a.name',(start,end)).fetchall()
+    out=io.StringIO();wr=csv.writer(out,delimiter=';');wr.writerow(['Service','UF','Code article','Article','Quantite'])
+    for r in rows:wr.writerow([r['service'],r['uf'] or '',r['article_code'],r['article_name'],r['quantity']])
+    return send_file(io.BytesIO(('\ufeff'+out.getvalue()).encode('utf-8')),mimetype='text/csv',as_attachment=True,download_name='statistiques_lingerie.csv')
+
+@app.post('/api/admin/users/<int:uid>/password')
+@login_required
+@admin_required
+def admin_reset_password(uid):
+    d=request.get_json() or {};password=str(d.get('password',''))
+    with db() as c:
+        u=c.execute('SELECT role FROM users WHERE id=%s',(uid,)).fetchone()
+        if not u:return jsonify(error='Compte introuvable'),404
+        if len(password)<(10 if u['role']=='admin' else 4):return jsonify(error='Mot de passe trop court'),400
+        c.execute('UPDATE users SET password_hash=%s WHERE id=%s',(generate_password_hash(password),uid));audit(c,'mot_de_passe_reinitialise',str(uid))
+    return {'ok':True}
+
+@app.get('/api/catalog')
+@login_required
+def catalog():
+    with db() as c:return jsonify(c.execute('SELECT m.barcode,s.name service,a.code article_code,a.name article_name FROM mappings m JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id WHERE s.active=TRUE ORDER BY s.name,a.name').fetchall())
+
+@app.get('/api/admin/barcode/<barcode>.pdf')
+@login_required
+@admin_required
+def barcode_pdf(barcode):
+    from reportlab.graphics.barcode import code128
+    with db() as c:
+        r=c.execute('SELECT s.name service,a.name article FROM mappings m JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id WHERE m.barcode=%s',(barcode,)).fetchone()
+    if not r:return jsonify(error='Code inconnu'),404
+    out=io.BytesIO();p=canvas.Canvas(out,pagesize=A4);p.setFont('Helvetica',12);p.drawString(35,780,r['service'][:70]);p.drawString(35,755,r['article'][:70]);code128.Code128(barcode,barHeight=55,barWidth=1.2).drawOn(p,35,670);p.save();out.seek(0)
+    return send_file(out,mimetype='application/pdf',as_attachment=True,download_name='code_barres_'+barcode+'.pdf')
 
 # Initialisation au chargement du module : fonctionne avec Gunicorn/Render (contrairement à __main__).
 init_db()
