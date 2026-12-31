@@ -45,7 +45,7 @@ def init_db():
             quantity INTEGER NOT NULL, reason TEXT, created_by BIGINT REFERENCES users, created_at TIMESTAMPTZ DEFAULT now())''')
         c.execute('''CREATE TABLE IF NOT EXISTS deliveries(id BIGSERIAL PRIMARY KEY, mapping_id BIGINT REFERENCES mappings,
             delivery_date DATE NOT NULL DEFAULT CURRENT_DATE, quantity INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'livre', created_by BIGINT REFERENCES users,
+            status TEXT NOT NULL DEFAULT 'a_preparer', created_by BIGINT REFERENCES users,
             validated_by BIGINT REFERENCES users, created_at TIMESTAMPTZ DEFAULT now())''')
         c.execute('''CREATE TABLE IF NOT EXISTS audit(id BIGSERIAL PRIMARY KEY, user_id BIGINT REFERENCES users,
             action TEXT NOT NULL, detail TEXT, created_at TIMESTAMPTZ DEFAULT now())''')
@@ -165,7 +165,7 @@ def forgot_password():
 @app.post('/api/password/reset')
 def reset_password():
     d=request.get_json() or {}; identity=str(d.get('identity','')).strip(); code=str(d.get('code','')).strip(); password=str(d.get('password',''))
-    if len(password)<4: return jsonify(error='Le nouveau mot de passe doit contenir au moins 4 caractères.'),400
+    if len(password)<10: return jsonify(error='Le nouveau mot de passe doit contenir au moins 10 caractères.'),400
     digest=hashlib.sha256(code.encode()).hexdigest()
     with db() as c:
         u=c.execute('SELECT id FROM users WHERE active=TRUE AND (username=%s OR lower(email)=lower(%s))',(identity,identity)).fetchone()
@@ -200,7 +200,7 @@ def releve():
         if not x:return jsonify(error='Code-barres inconnu'),404
         dot=int(x['dotations'][date.today().weekday()]); qty=max(0,dot-remaining)
         c.execute("INSERT INTO movements(mapping_id,movement_type,remaining,quantity,created_by) VALUES(%s,'releve',%s,%s,%s)",(x['id'],remaining,qty,session['uid']))
-        if qty>0: c.execute("INSERT INTO deliveries(mapping_id,quantity,created_by,status) VALUES(%s,%s,%s,'livre')",(x['id'],qty,session['uid']))
+        if qty>0: c.execute("INSERT INTO deliveries(mapping_id,quantity,created_by) VALUES(%s,%s,%s)",(x['id'],qty,session['uid']))
         return {'dotation':dot,'remaining':remaining,'quantity':qty,'status':'a_preparer' if qty else 'aucun_complement'}
 
 @app.post('/api/urgent')
@@ -213,7 +213,7 @@ def urgent():
         x=c.execute('SELECT id FROM mappings WHERE barcode=%s',(barcode,)).fetchone()
         if not x:return jsonify(error='Code-barres inconnu'),404
         c.execute("INSERT INTO movements(mapping_id,movement_type,quantity,reason,created_by) VALUES(%s,'urgent',%s,%s,%s)",(x['id'],qty,str(d.get('reason',''))[:500],session['uid']))
-        c.execute("INSERT INTO deliveries(mapping_id,quantity,created_by,status) VALUES(%s,%s,%s,'livre')",(x['id'],qty,session['uid']))
+        c.execute("INSERT INTO deliveries(mapping_id,quantity,created_by) VALUES(%s,%s,%s)",(x['id'],qty,session['uid']))
     return {'ok':True}
 
 @app.get('/api/deliveries')
@@ -252,7 +252,7 @@ def admin_users():
 @admin_required
 def save_user():
     d=request.get_json() or {}; username=str(d.get('username','')).strip(); password=str(d.get('password','')); full_name=str(d.get('full_name',username)).strip(); email=str(d.get('email','')).strip() or None
-    if not username or len(password)<(10 if d.get('role')=='admin' else 4):return jsonify(error='Mot de passe de 4 caractères minimum pour les préparateurs et 10 pour les administrateurs'),400
+    if not username or len(password)<10:return jsonify(error='Identifiant obligatoire et mot de passe de 10 caractères minimum'),400
     role='admin' if d.get('role')=='admin' else 'preparateur'
     with db() as c:
         c.execute('INSERT INTO users(username,full_name,email,password_hash,role) VALUES(%s,%s,%s,%s,%s)',(username,full_name,email,generate_password_hash(password),role))
@@ -276,7 +276,7 @@ def admin_mappings():
 @admin_required
 def save_mapping():
     d=request.get_json() or {}
-    barcode=str(d.get('barcode','')).strip() or ('GHNE'+secrets.token_hex(7).upper()); service=str(d.get('service','')).strip(); code=str(d.get('article_code','')).strip(); label=str(d.get('article_name','')).strip()
+    barcode=str(d.get('barcode','')).strip(); service=str(d.get('service','')).strip(); code=str(d.get('article_code','')).strip(); label=str(d.get('article_name','')).strip()
     if not all([barcode,service,code,label]): return jsonify(error='Code-barres, service, code article et désignation sont obligatoires.'),400
     try:
         dotations=[max(0,int(d.get('dotations',{}).get(k,0) or 0)) for k in ['lun','mar','mer','jeu','ven','sam','dim']]
@@ -297,8 +297,8 @@ def save_service():
     if not name:return jsonify(error='Nom obligatoire'),400
     with db() as c:
         sid=d.get('id');uf=str(d.get('uf','')).strip() or None
-        if sid:c.execute('UPDATE services SET name=%s,uf=%s,active=TRUE WHERE id=%s',(name,uf,sid))
-        else:c.execute('INSERT INTO services(name,uf,active) VALUES(%s,%s,TRUE) ON CONFLICT(name) DO UPDATE SET uf=EXCLUDED.uf,active=TRUE',(name,uf))
+        if sid:c.execute('UPDATE services SET name=%s,uf=%s WHERE id=%s',(name,uf,sid))
+        else:c.execute('INSERT INTO services(name,uf,active) VALUES(%s,%s,TRUE) ON CONFLICT(name) DO UPDATE SET active=TRUE,uf=EXCLUDED.uf',(name,uf))
         audit(c,'service_enregistre',name)
     return {'ok':True}
 
@@ -401,7 +401,7 @@ def history():
             LEFT JOIN users u ON u.id=mv.created_by WHERE mv.movement_date BETWEEN %s AND %s ORDER BY mv.created_at DESC LIMIT 2000''',(start,end)).fetchall()
     return jsonify(rows)
 
-def date_range():
+def selected_dates():
     start=request.args.get('start') or request.args.get('date') or date.today().isoformat()
     end=request.args.get('end') or start
     try:
@@ -410,105 +410,95 @@ def date_range():
     except ValueError:return None
     return start,end
 
-def matrix_rows(start,end):
+def full_matrix(start,end):
+    # All active services and all articles in the catalog, including zero deliveries.
     with db() as c:
-        rows=c.execute("""SELECT s.id service_id,s.name service,s.uf,a.code article_code,a.name article_name,
-            SUM(d.quantity)::int quantity FROM deliveries d JOIN mappings m ON m.id=d.mapping_id
-            JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id
+        services=c.execute('SELECT id,name,uf FROM services WHERE active=TRUE ORDER BY name').fetchall()
+        articles=c.execute('SELECT id,code,name FROM articles ORDER BY name,code').fetchall()
+        delivered=c.execute("""SELECT m.service_id,m.article_id,SUM(d.quantity)::int quantity
+            FROM deliveries d JOIN mappings m ON m.id=d.mapping_id
             WHERE d.delivery_date BETWEEN %s AND %s
-            GROUP BY s.id,s.name,s.uf,a.code,a.name ORDER BY s.name,a.name""",(start,end)).fetchall()
-    return rows
+            GROUP BY m.service_id,m.article_id""",(start,end)).fetchall()
+    return services,articles,{(r['service_id'],r['article_id']):r['quantity'] for r in delivered}
 
 @app.get('/api/matrix')
 @login_required
-def matrix_data():
-    period=date_range()
-    if not period:return jsonify(error='Période invalide'),400
-    return jsonify(rows=matrix_rows(*period),start=period[0],end=period[1])
+def matrix():
+    dates=selected_dates()
+    if not dates:return jsonify(error='Dates invalides'),400
+    services,articles,values=full_matrix(*dates)
+    return jsonify(services=services,articles=articles,values=[{'service_id':sid,'article_id':aid,'quantity':q} for (sid,aid),q in values.items()],start=dates[0],end=dates[1])
 
 @app.get('/api/preparation.csv')
 @login_required
 def preparation_csv():
-    period=date_range()
-    if not period:return jsonify(error='Période invalide'),400
-    rows=matrix_rows(*period)
-    services=sorted({(r['service_id'],r['service'],r['uf']) for r in rows},key=lambda x:x[1])
-    articles=sorted({(r['article_code'],r['article_name']) for r in rows},key=lambda x:(x[1],x[0]))
-    quantities=defaultdict(int)
-    for r in rows:quantities[(r['service_id'],r['article_code'],r['article_name'])]+=r['quantity']
-    out=io.StringIO();w=csv.writer(out,delimiter=';')
-    w.writerow(['Période du',period[0],'au',period[1]])
-    w.writerow(['Service','UF']+[code+' - '+name for code,name in articles])
-    for sid,service,uf in services:w.writerow([service,uf or '']+[quantities[(sid,code,name)] or '' for code,name in articles])
-    w.writerow(['TOTAL','']+[sum(quantities[(sid,code,name)] for sid,_,_ in services) for code,name in articles])
-    data=io.BytesIO(('\ufeff'+out.getvalue()).encode('utf-8'));data.seek(0)
-    return send_file(data,mimetype='text/csv',as_attachment=True,download_name='lingerie_livraisons_'+period[0]+'_'+period[1]+'.csv')
+    dates=selected_dates()
+    if not dates:return jsonify(error='Dates invalides'),400
+    services,articles,values=full_matrix(*dates)
+    out=io.StringIO();writer=csv.writer(out,delimiter=';')
+    writer.writerow(['Période',dates[0],dates[1]])
+    writer.writerow(['Service','UF']+[a['code']+' '+a['name'] for a in articles])
+    for service in services:writer.writerow([service['name'],service['uf'] or '']+[values.get((service['id'],a['id']),'') for a in articles])
+    writer.writerow(['TOTAL','']+[sum(values.get((service['id'],a['id']),0) for service in services) for a in articles])
+    buf=io.BytesIO(('\ufeff'+out.getvalue()).encode('utf-8'));buf.seek(0)
+    return send_file(buf,mimetype='text/csv',as_attachment=True,download_name='lingerie_'+dates[0]+'_'+dates[1]+'.csv')
 
 @app.get('/api/preparation.pdf')
 @login_required
 def preparation_pdf():
-    period=date_range()
-    if not period:return jsonify(error='Période invalide'),400
-    return matrix_pdf(matrix_rows(*period),*period)
+    dates=selected_dates()
+    if not dates:return jsonify(error='Dates invalides'),400
+    services,articles,values=full_matrix(*dates)
+    return render_matrix_pdf(services,articles,values,*dates)
 
-def matrix_pdf(rows,start,end):
-    # A4 landscape. All services included, with a new page only if the matrix cannot fit legibly.
-    from reportlab.lib.utils import simpleSplit
-    from reportlab.pdfbase.pdfmetrics import stringWidth
-    services=sorted({(r['service_id'],r['service'],r['uf']) for r in rows},key=lambda x:x[1])
-    articles=sorted({(r['article_code'],r['article_name']) for r in rows},key=lambda x:(x[1],x[0]))
-    quantities=defaultdict(int)
-    for r in rows:quantities[(r['service_id'],r['article_code'],r['article_name'])]+=r['quantity']
+def render_matrix_pdf(services,articles,values,start,end):
+    # Landscape A4, one complete matrix, centered headers and quantities.
     out=io.BytesIO();pdf=canvas.Canvas(out,pagesize=landscape(A4));w,h=landscape(A4)
-    navy=colors.HexColor('#173B60');red=colors.HexColor('#FCE7E7');light=colors.HexColor('#F1F5F9');border=colors.HexColor('#DCE5EE')
-    left=24;right=24;labelw=207;available=w-left-right-labelw
-    # If the list is too wide, split article columns across pages; never silently omit services.
-    cols_per_page= min(20,max(1,len(articles)))
-    chunks=[articles[i:i+cols_per_page] for i in range(0,len(articles),cols_per_page)] or [[]]
-    for page,chunk in enumerate(chunks,1):
-        cw=available/max(1,len(chunk));rowh=min(15,(h-205)/max(1,len(services)+1));font=max(5,min(8,cw/2.8))
-        pdf.setFillColor(navy);pdf.rect(0,h-62,w,62,stroke=0,fill=1)
-        pdf.setFillColor(colors.white);pdf.setFont('Helvetica-Bold',16);pdf.drawString(left,h-27,'GHNE  |  LIVRAISONS DE LINGERIE')
-        pdf.setFont('Helvetica',9);pdf.drawString(left,h-46,'Du '+date.fromisoformat(start).strftime('%d/%m/%Y')+' au '+date.fromisoformat(end).strftime('%d/%m/%Y')+'   |   Quantités livrées par service et article')
-        pdf.drawRightString(w-right,h-46,f'Page {page}/{len(chunks)}')
-        y=h-151
-        pdf.setFillColor(light);pdf.rect(left,y-7,w-left-right,86,fill=1,stroke=0)
-        pdf.setFillColor(navy);pdf.setFont('Helvetica-Bold',9);pdf.drawString(left+6,y,'SERVICE / UF')
-        for i,(code,name) in enumerate(chunk):
-            x=left+labelw+(i+.5)*cw
-            pdf.saveState();pdf.translate(x,y+3);pdf.rotate(60);pdf.setFont('Helvetica-Bold',min(7.5,font));pdf.setFillColor(navy);pdf.drawString(0,0,str(code)+'  '+str(name)[:24]);pdf.restoreState()
-        y-=14
-        for idx,(sid,service,uf) in enumerate(services):
-            if y-rowh<35:
-                # This should only occur for unusually large numbers of services; retain every row.
-                pdf.showPage();y=h-60
-            pdf.setFillColor(colors.white if idx%2 else light);pdf.rect(left,y-rowh+3,w-left-right,rowh,fill=1,stroke=0)
-            pdf.setFillColor(navy);pdf.setFont('Helvetica',7.2);pdf.drawString(left+5,y-7,str(service)[:44])
-            if uf:pdf.setFont('Helvetica',6);pdf.drawRightString(left+labelw-6,y-7,str(uf)[:12])
-            for i,(code,name) in enumerate(chunk):
-                x=left+labelw+i*cw;q=quantities[(sid,code,name)]
-                if q==0:pdf.setFillColor(red);pdf.rect(x,y-rowh+3,cw,rowh,fill=1,stroke=0)
-                else:pdf.setFillColor(navy);pdf.setFont('Helvetica-Bold',font);pdf.drawCentredString(x+cw/2,y-7,str(q))
-                pdf.setStrokeColor(border);pdf.line(x,y-rowh+3,x,y+3)
-            pdf.setStrokeColor(border);pdf.line(left,y-rowh+3,w-right,y-rowh+3);y-=rowh
-        y-=8;pdf.setFillColor(navy);pdf.setFont('Helvetica-Bold',8);pdf.drawString(left+5,y,'TOTAL PAR ARTICLE')
-        for i,(code,name) in enumerate(chunk):
-            total=sum(quantities[(sid,code,name)] for sid,_,_ in services)
-            pdf.drawCentredString(left+labelw+(i+.5)*cw,y,str(total))
-        pdf.setFont('Helvetica',7);pdf.setFillColor(colors.HexColor('#718096'));pdf.drawString(left,18,'Cases rose clair : aucune livraison enregistrée pour cet article et ce service sur la période.')
-        pdf.showPage()
+    navy=colors.HexColor('#163A5F');pale=colors.HexColor('#FCE7E7');line=colors.HexColor('#D7E2EC');stripe=colors.HexColor('#F4F7FA')
+    left=18;right=18;labelw=204;header_y=h-164;bottom=37
+    count=max(1,len(articles));cw=(w-left-right-labelw)/count
+    rowh=min(14,(header_y-bottom-19)/max(1,len(services)))
+    font=max(3.7,min(7,cw*.33))
+    pdf.setFillColor(navy);pdf.rect(0,h-62,w,62,stroke=0,fill=1)
+    pdf.setFillColor(colors.white);pdf.setFont('Helvetica-Bold',15);pdf.drawCentredString(w/2,h-27,'GHNE  |  TABLEAU GLOBAL DE LINGERIE')
+    pdf.setFont('Helvetica',9);pdf.drawCentredString(w/2,h-46,'Du '+date.fromisoformat(start).strftime('%d/%m/%Y')+' au '+date.fromisoformat(end).strftime('%d/%m/%Y'))
+    pdf.setFillColor(colors.HexColor('#EAF1F7'));pdf.rect(left,header_y-7,w-left-right,98,stroke=0,fill=1)
+    pdf.setFillColor(navy);pdf.setFont('Helvetica-Bold',8);pdf.drawCentredString(left+labelw/2,header_y-1,'SERVICES / UF')
+    for i,a in enumerate(articles):
+        x=left+labelw+(i+.5)*cw
+        pdf.saveState();pdf.translate(x,header_y+6);pdf.rotate(90);pdf.setFillColor(navy);pdf.setFont('Helvetica-Bold',font)
+        label=str(a['code'])+' '+str(a['name'])
+        pdf.drawString(0,0,label[:32]);pdf.restoreState()
+    y=header_y-12
+    for k,service in enumerate(services):
+        pdf.setFillColor(colors.white if k%2 else stripe);pdf.rect(left,y-rowh+2,w-left-right,rowh,fill=1,stroke=0)
+        pdf.setFillColor(navy);pdf.setFont('Helvetica',6.5)
+        name=str(service['name']);pdf.drawString(left+4,y-7,name[:45])
+        if service['uf']:pdf.setFont('Helvetica',5.5);pdf.drawRightString(left+labelw-4,y-7,str(service['uf'])[:12])
+        for i,a in enumerate(articles):
+            x=left+labelw+i*cw;q=values.get((service['id'],a['id']),0)
+            if not q:pdf.setFillColor(pale);pdf.rect(x,y-rowh+2,cw,rowh,stroke=0,fill=1)
+            else:pdf.setFillColor(navy);pdf.setFont('Helvetica-Bold',font);pdf.drawCentredString(x+cw/2,y-7,str(q))
+            pdf.setStrokeColor(line);pdf.line(x,y-rowh+2,x,y+2)
+        pdf.setStrokeColor(line);pdf.line(left,y-rowh+2,w-right,y-rowh+2);y-=rowh
+    pdf.setFillColor(navy);pdf.setFont('Helvetica-Bold',7);pdf.drawCentredString(left+labelw/2,y-8,'TOTAL PAR ARTICLE')
+    for i,a in enumerate(articles):
+        total=sum(values.get((sv['id'],a['id']),0) for sv in services)
+        pdf.drawCentredString(left+labelw+(i+.5)*cw,y-8,str(total))
+    pdf.setFillColor(colors.HexColor('#64748B'));pdf.setFont('Helvetica',7)
+    pdf.drawString(left,16,'Cases rouge clair : aucune livraison enregistrée. Tous les services actifs figurent dans le tableau.')
     pdf.save();out.seek(0)
-    return send_file(out,mimetype='application/pdf',as_attachment=True,download_name='lingerie_livraisons_'+start+'_'+end+'.pdf')
+    return send_file(out,mimetype='application/pdf',as_attachment=True,download_name='lingerie_'+start+'_'+end+'.pdf')
 
 @app.delete('/api/admin/services/<int:sid>')
 @login_required
 @admin_required
-def delete_service(sid):
-    # Archive rather than cascade delete: preserve all past movements and statistics.
+def remove_service(sid):
+    # Archive: keep historical records and all related delivery lines.
     with db() as c:
-        row=c.execute('SELECT name FROM services WHERE id=%s',(sid,)).fetchone()
-        if not row:return jsonify(error='Service introuvable'),404
-        c.execute('UPDATE services SET active=FALSE WHERE id=%s',(sid,));audit(c,'service_archive',row['name'])
+        r=c.execute('SELECT name FROM services WHERE id=%s',(sid,)).fetchone()
+        if not r:return jsonify(error='Service introuvable'),404
+        c.execute('UPDATE services SET active=FALSE WHERE id=%s',(sid,));audit(c,'service_archive',r['name'])
     return {'ok':True}
 
 # Initialisation au chargement du module : fonctionne avec Gunicorn/Render (contrairement à __main__).
