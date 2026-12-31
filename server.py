@@ -239,7 +239,7 @@ def validate(did):
 @login_required
 @admin_required
 def admin_services():
-    with db() as c:return jsonify(c.execute('SELECT id,name,uf,active FROM services ORDER BY name').fetchall())
+    with db() as c:return jsonify(c.execute('SELECT id,name,uf,active FROM services WHERE active=TRUE ORDER BY name').fetchall())
 
 @app.get('/api/admin/users')
 @login_required
@@ -252,7 +252,7 @@ def admin_users():
 @admin_required
 def save_user():
     d=request.get_json() or {}; username=str(d.get('username','')).strip(); password=str(d.get('password','')); full_name=str(d.get('full_name',username)).strip(); email=str(d.get('email','')).strip() or None
-    if not username or len(password)<(10 if d.get('role')=='admin' else 4):return jsonify(error='Identifiant obligatoire et mot de passe trop court (4 caractères préparateur, 10 administrateur)'),400
+    if not username or len(password)<(10 if d.get('role')=='admin' else 4):return jsonify(error='Mot de passe de 4 caractères minimum pour les préparateurs et 10 pour les administrateurs'),400
     role='admin' if d.get('role')=='admin' else 'preparateur'
     with db() as c:
         c.execute('INSERT INTO users(username,full_name,email,password_hash,role) VALUES(%s,%s,%s,%s,%s)',(username,full_name,email,generate_password_hash(password),role))
@@ -296,9 +296,9 @@ def save_service():
     d=request.get_json() or {}; name=str(d.get('name','')).strip()
     if not name:return jsonify(error='Nom obligatoire'),400
     with db() as c:
-        sid=d.get('id'); uf=str(d.get('uf','')).strip() or None
-        if sid: c.execute('UPDATE services SET name=%s,uf=%s WHERE id=%s',(name,uf,sid))
-        else: c.execute('INSERT INTO services(name,uf) VALUES(%s,%s) ON CONFLICT(name) DO UPDATE SET uf=EXCLUDED.uf',(name,uf))
+        sid=d.get('id');uf=str(d.get('uf','')).strip() or None
+        if sid:c.execute('UPDATE services SET name=%s,uf=%s,active=TRUE WHERE id=%s',(name,uf,sid))
+        else:c.execute('INSERT INTO services(name,uf,active) VALUES(%s,%s,TRUE) ON CONFLICT(name) DO UPDATE SET uf=EXCLUDED.uf,active=TRUE',(name,uf))
         audit(c,'service_enregistre',name)
     return {'ok':True}
 
@@ -401,88 +401,115 @@ def history():
             LEFT JOIN users u ON u.id=mv.created_by WHERE mv.movement_date BETWEEN %s AND %s ORDER BY mv.created_at DESC LIMIT 2000''',(start,end)).fetchall()
     return jsonify(rows)
 
-@app.get('/api/preparation.pdf')
-@login_required
-def preparation_pdf():
-    day=request.args.get('date',date.today().isoformat())
-    with db() as c:
-        rows=c.execute('''SELECT s.name service,a.code article_code,a.name article_name,SUM(d.quantity)::int quantity
-            FROM deliveries d JOIN mappings m ON m.id=d.mapping_id JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id
-            WHERE d.delivery_date=%s GROUP BY s.name,a.code,a.name ORDER BY s.name,a.name''',(day,)).fetchall()
-    return matrix_pdf(rows, day)
+def date_range():
+    start=request.args.get('start') or request.args.get('date') or date.today().isoformat()
+    end=request.args.get('end') or start
+    try:
+        a=date.fromisoformat(start);b=date.fromisoformat(end)
+        if a>b or (b-a).days>3660:raise ValueError()
+    except ValueError:return None
+    return start,end
 
-def matrix_pdf(rows, day):
-    services=sorted({r['service'] for r in rows}); articles=sorted({(r['article_code'],r['article_name']) for r in rows})
-    values=defaultdict(int)
-    for r in rows: values[(r['service'],r['article_code'],r['article_name'])]+=r['quantity']
-    out=io.BytesIO(); p=canvas.Canvas(out,pagesize=landscape(A4)); w,h=landscape(A4)
-    p.setFont('Helvetica-Bold',13);p.drawString(25,h-27,'GHNE - Preparation lingerie - '+datetime.strptime(day,'%Y-%m-%d').strftime('%d/%m/%Y'))
-    p.setFont('Helvetica',8);p.drawString(25,h-42,'Quantites par service et article - total journalier')
-    n=max(1,len(articles)); col=(w-220)/n; rowh=min(19,(h-120)/max(1,len(services)+1)); fs=max(3,min(8,col/4))
-    y=h-78;p.setFont('Helvetica-Bold',7);p.drawString(25,y,'SERVICE')
-    for i,(code,label) in enumerate(articles):
-        p.saveState();p.translate(220+i*col+col/2,y);p.rotate(55);p.setFont('Helvetica',fs);p.drawString(0,0,str(code)+' '+str(label)[:23]);p.restoreState()
-    y-=14
-    for service in services:
-        if y<35:break
-        p.setFont('Helvetica',7);p.drawString(25,y,str(service)[:40])
-        for i,(code,label) in enumerate(articles):
-            v=values[(service,code,label)]
-            if v:p.setFont('Helvetica',fs);p.drawCentredString(220+i*col+col/2,y,str(v))
-        p.setStrokeColor(colors.lightgrey);p.line(25,y-4,w-20,y-4);y-=rowh
-    p.setFont('Helvetica-Bold',7);p.drawString(25,max(20,y),'TOTAL')
-    for i,(code,label) in enumerate(articles):p.drawCentredString(220+i*col+col/2,max(20,y),str(sum(values[(service,code,label)] for service in services)))
-    p.save();out.seek(0)
-    return send_file(out,mimetype='application/pdf',as_attachment=True,download_name=f'preparation_lingerie_{day}.pdf')
+def matrix_rows(start,end):
+    with db() as c:
+        rows=c.execute("""SELECT s.id service_id,s.name service,s.uf,a.code article_code,a.name article_name,
+            SUM(d.quantity)::int quantity FROM deliveries d JOIN mappings m ON m.id=d.mapping_id
+            JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id
+            WHERE d.delivery_date BETWEEN %s AND %s
+            GROUP BY s.id,s.name,s.uf,a.code,a.name ORDER BY s.name,a.name""",(start,end)).fetchall()
+    return rows
+
+@app.get('/api/matrix')
+@login_required
+def matrix_data():
+    period=date_range()
+    if not period:return jsonify(error='Période invalide'),400
+    return jsonify(rows=matrix_rows(*period),start=period[0],end=period[1])
 
 @app.get('/api/preparation.csv')
 @login_required
 def preparation_csv():
-    day=request.args.get('date',date.today().isoformat())
-    with db() as c:
-        rows=c.execute('SELECT s.name service,s.uf,a.code article_code,a.name article_name,SUM(d.quantity)::int quantity FROM deliveries d JOIN mappings m ON m.id=d.mapping_id JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id WHERE d.delivery_date=%s GROUP BY s.name,s.uf,a.code,a.name ORDER BY s.name,a.name',(day,)).fetchall()
-    out=io.StringIO();wr=csv.writer(out,delimiter=';');wr.writerow(['Date','Service','UF','Code article','Article','Quantite'])
-    for r in rows:wr.writerow([day,r['service'],r['uf'] or '',r['article_code'],r['article_name'],r['quantity']])
-    return send_file(io.BytesIO(('\ufeff'+out.getvalue()).encode('utf-8')),mimetype='text/csv',as_attachment=True,download_name=f'preparation_{day}.csv')
+    period=date_range()
+    if not period:return jsonify(error='Période invalide'),400
+    rows=matrix_rows(*period)
+    services=sorted({(r['service_id'],r['service'],r['uf']) for r in rows},key=lambda x:x[1])
+    articles=sorted({(r['article_code'],r['article_name']) for r in rows},key=lambda x:(x[1],x[0]))
+    quantities=defaultdict(int)
+    for r in rows:quantities[(r['service_id'],r['article_code'],r['article_name'])]+=r['quantity']
+    out=io.StringIO();w=csv.writer(out,delimiter=';')
+    w.writerow(['Période du',period[0],'au',period[1]])
+    w.writerow(['Service','UF']+[code+' - '+name for code,name in articles])
+    for sid,service,uf in services:w.writerow([service,uf or '']+[quantities[(sid,code,name)] or '' for code,name in articles])
+    w.writerow(['TOTAL','']+[sum(quantities[(sid,code,name)] for sid,_,_ in services) for code,name in articles])
+    data=io.BytesIO(('\ufeff'+out.getvalue()).encode('utf-8'));data.seek(0)
+    return send_file(data,mimetype='text/csv',as_attachment=True,download_name='lingerie_livraisons_'+period[0]+'_'+period[1]+'.csv')
 
-@app.get('/api/admin/stats.csv')
+@app.get('/api/preparation.pdf')
+@login_required
+def preparation_pdf():
+    period=date_range()
+    if not period:return jsonify(error='Période invalide'),400
+    return matrix_pdf(matrix_rows(*period),*period)
+
+def matrix_pdf(rows,start,end):
+    # A4 landscape. All services included, with a new page only if the matrix cannot fit legibly.
+    from reportlab.lib.utils import simpleSplit
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    services=sorted({(r['service_id'],r['service'],r['uf']) for r in rows},key=lambda x:x[1])
+    articles=sorted({(r['article_code'],r['article_name']) for r in rows},key=lambda x:(x[1],x[0]))
+    quantities=defaultdict(int)
+    for r in rows:quantities[(r['service_id'],r['article_code'],r['article_name'])]+=r['quantity']
+    out=io.BytesIO();pdf=canvas.Canvas(out,pagesize=landscape(A4));w,h=landscape(A4)
+    navy=colors.HexColor('#173B60');red=colors.HexColor('#FCE7E7');light=colors.HexColor('#F1F5F9');border=colors.HexColor('#DCE5EE')
+    left=24;right=24;labelw=207;available=w-left-right-labelw
+    # If the list is too wide, split article columns across pages; never silently omit services.
+    cols_per_page= min(20,max(1,len(articles)))
+    chunks=[articles[i:i+cols_per_page] for i in range(0,len(articles),cols_per_page)] or [[]]
+    for page,chunk in enumerate(chunks,1):
+        cw=available/max(1,len(chunk));rowh=min(15,(h-205)/max(1,len(services)+1));font=max(5,min(8,cw/2.8))
+        pdf.setFillColor(navy);pdf.rect(0,h-62,w,62,stroke=0,fill=1)
+        pdf.setFillColor(colors.white);pdf.setFont('Helvetica-Bold',16);pdf.drawString(left,h-27,'GHNE  |  LIVRAISONS DE LINGERIE')
+        pdf.setFont('Helvetica',9);pdf.drawString(left,h-46,'Du '+date.fromisoformat(start).strftime('%d/%m/%Y')+' au '+date.fromisoformat(end).strftime('%d/%m/%Y')+'   |   Quantités livrées par service et article')
+        pdf.drawRightString(w-right,h-46,f'Page {page}/{len(chunks)}')
+        y=h-151
+        pdf.setFillColor(light);pdf.rect(left,y-7,w-left-right,86,fill=1,stroke=0)
+        pdf.setFillColor(navy);pdf.setFont('Helvetica-Bold',9);pdf.drawString(left+6,y,'SERVICE / UF')
+        for i,(code,name) in enumerate(chunk):
+            x=left+labelw+(i+.5)*cw
+            pdf.saveState();pdf.translate(x,y+3);pdf.rotate(60);pdf.setFont('Helvetica-Bold',min(7.5,font));pdf.setFillColor(navy);pdf.drawString(0,0,str(code)+'  '+str(name)[:24]);pdf.restoreState()
+        y-=14
+        for idx,(sid,service,uf) in enumerate(services):
+            if y-rowh<35:
+                # This should only occur for unusually large numbers of services; retain every row.
+                pdf.showPage();y=h-60
+            pdf.setFillColor(colors.white if idx%2 else light);pdf.rect(left,y-rowh+3,w-left-right,rowh,fill=1,stroke=0)
+            pdf.setFillColor(navy);pdf.setFont('Helvetica',7.2);pdf.drawString(left+5,y-7,str(service)[:44])
+            if uf:pdf.setFont('Helvetica',6);pdf.drawRightString(left+labelw-6,y-7,str(uf)[:12])
+            for i,(code,name) in enumerate(chunk):
+                x=left+labelw+i*cw;q=quantities[(sid,code,name)]
+                if q==0:pdf.setFillColor(red);pdf.rect(x,y-rowh+3,cw,rowh,fill=1,stroke=0)
+                else:pdf.setFillColor(navy);pdf.setFont('Helvetica-Bold',font);pdf.drawCentredString(x+cw/2,y-7,str(q))
+                pdf.setStrokeColor(border);pdf.line(x,y-rowh+3,x,y+3)
+            pdf.setStrokeColor(border);pdf.line(left,y-rowh+3,w-right,y-rowh+3);y-=rowh
+        y-=8;pdf.setFillColor(navy);pdf.setFont('Helvetica-Bold',8);pdf.drawString(left+5,y,'TOTAL PAR ARTICLE')
+        for i,(code,name) in enumerate(chunk):
+            total=sum(quantities[(sid,code,name)] for sid,_,_ in services)
+            pdf.drawCentredString(left+labelw+(i+.5)*cw,y,str(total))
+        pdf.setFont('Helvetica',7);pdf.setFillColor(colors.HexColor('#718096'));pdf.drawString(left,18,'Cases rose clair : aucune livraison enregistrée pour cet article et ce service sur la période.')
+        pdf.showPage()
+    pdf.save();out.seek(0)
+    return send_file(out,mimetype='application/pdf',as_attachment=True,download_name='lingerie_livraisons_'+start+'_'+end+'.pdf')
+
+@app.delete('/api/admin/services/<int:sid>')
 @login_required
 @admin_required
-def stats_csv():
-    start=request.args.get('start',date.today().replace(day=1).isoformat());end=request.args.get('end',date.today().isoformat())
+def delete_service(sid):
+    # Archive rather than cascade delete: preserve all past movements and statistics.
     with db() as c:
-        rows=c.execute('SELECT s.name service,s.uf,a.code article_code,a.name article_name,SUM(d.quantity)::int quantity FROM deliveries d JOIN mappings m ON m.id=d.mapping_id JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id WHERE d.delivery_date BETWEEN %s AND %s GROUP BY s.name,s.uf,a.code,a.name ORDER BY s.name,a.name',(start,end)).fetchall()
-    out=io.StringIO();wr=csv.writer(out,delimiter=';');wr.writerow(['Service','UF','Code article','Article','Quantite'])
-    for r in rows:wr.writerow([r['service'],r['uf'] or '',r['article_code'],r['article_name'],r['quantity']])
-    return send_file(io.BytesIO(('\ufeff'+out.getvalue()).encode('utf-8')),mimetype='text/csv',as_attachment=True,download_name='statistiques_lingerie.csv')
-
-@app.post('/api/admin/users/<int:uid>/password')
-@login_required
-@admin_required
-def admin_reset_password(uid):
-    d=request.get_json() or {};password=str(d.get('password',''))
-    with db() as c:
-        u=c.execute('SELECT role FROM users WHERE id=%s',(uid,)).fetchone()
-        if not u:return jsonify(error='Compte introuvable'),404
-        if len(password)<(10 if u['role']=='admin' else 4):return jsonify(error='Mot de passe trop court'),400
-        c.execute('UPDATE users SET password_hash=%s WHERE id=%s',(generate_password_hash(password),uid));audit(c,'mot_de_passe_reinitialise',str(uid))
+        row=c.execute('SELECT name FROM services WHERE id=%s',(sid,)).fetchone()
+        if not row:return jsonify(error='Service introuvable'),404
+        c.execute('UPDATE services SET active=FALSE WHERE id=%s',(sid,));audit(c,'service_archive',row['name'])
     return {'ok':True}
-
-@app.get('/api/catalog')
-@login_required
-def catalog():
-    with db() as c:return jsonify(c.execute('SELECT m.barcode,s.name service,a.code article_code,a.name article_name FROM mappings m JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id WHERE s.active=TRUE ORDER BY s.name,a.name').fetchall())
-
-@app.get('/api/admin/barcode/<barcode>.pdf')
-@login_required
-@admin_required
-def barcode_pdf(barcode):
-    from reportlab.graphics.barcode import code128
-    with db() as c:
-        r=c.execute('SELECT s.name service,a.name article FROM mappings m JOIN services s ON s.id=m.service_id JOIN articles a ON a.id=m.article_id WHERE m.barcode=%s',(barcode,)).fetchone()
-    if not r:return jsonify(error='Code inconnu'),404
-    out=io.BytesIO();p=canvas.Canvas(out,pagesize=A4);p.setFont('Helvetica',12);p.drawString(35,780,r['service'][:70]);p.drawString(35,755,r['article'][:70]);code128.Code128(barcode,barHeight=55,barWidth=1.2).drawOn(p,35,670);p.save();out.seek(0)
-    return send_file(out,mimetype='application/pdf',as_attachment=True,download_name='code_barres_'+barcode+'.pdf')
 
 # Initialisation au chargement du module : fonctionne avec Gunicorn/Render (contrairement à __main__).
 init_db()
